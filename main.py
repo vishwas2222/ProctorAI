@@ -15,12 +15,10 @@ from collections import deque
 # =====================================
 # 🔹 Initialize models
 # =====================================
-# YOLOv8 model
 yolo_model = YOLO('yolov8n.pt')
 device = 'cuda' if torch.cuda.is_available() else 'cpu'
 yolo_model.model.to(device)
 
-# MediaPipe
 mp_face = mp.solutions.face_mesh.FaceMesh(refine_landmarks=True, max_num_faces=3)
 mp_hands = mp.solutions.hands.Hands(max_num_hands=2, min_detection_confidence=0.7)
 mp_draw = mp.solutions.drawing_utils
@@ -145,7 +143,6 @@ def yolo_thread(frame_getter):
 def facemesh_thread(frame_getter):
     global face_data, hand_alert, gaze_history, blink_counter, total_blinks
     no_face_start = None
-    TURN_AWAY_ANGLE = 25
     LEFT_EYE_IDX = [33, 160, 158, 133, 153, 144]
     RIGHT_EYE_IDX = [362, 385, 387, 263, 373, 380]
 
@@ -168,15 +165,15 @@ def facemesh_thread(frame_getter):
                 face_data["no_face"] = False
                 face_data["eye_alert"] = False
                 for face_landmarks in results_face.multi_face_landmarks:
+                    # Head yaw estimation
+                    nose = face_landmarks.landmark[1]
                     left_eye = face_landmarks.landmark[33]
                     right_eye = face_landmarks.landmark[263]
-                    dx = abs(left_eye.x - right_eye.x)
-                    dy = abs(left_eye.y - right_eye.y)
-                    angle = np.degrees(np.arctan(dy/dx if dx != 0 else 0))
-                    if angle > TURN_AWAY_ANGLE:
+                    head_yaw = (right_eye.x - left_eye.x)/2 - (nose.x - 0.5)
+                    if head_yaw < -0.15 or head_yaw > 0.15:
                         face_data["turned_away"] = True
 
-                    # Eye gaze
+                    # Eye gaze velocity
                     left_iris = face_landmarks.landmark[468]
                     right_iris = face_landmarks.landmark[473]
                     gaze_x = (left_iris.x + right_iris.x)/2
@@ -248,7 +245,6 @@ def holistic_thread(frame_getter):
                     if lm.y > 0.6:
                         gesture_alert = True
                         break
-            # Additional rules like hand-to-ear gestures can be added here
         time.sleep(0.05)
 
 # =====================================
@@ -276,27 +272,21 @@ while True:
 
     # ------------------ FACE ALERTS ------------------
     with face_lock:
-        face_alert = False
         distraction = (face_data["turned_away"] or face_data["eye_alert"]) and (voice_active or (time.time() - last_voice_time < SILENCE_TIMEOUT))
         if face_data["count"] > 1:
-            face_alert = True
             current_alerts.add("⚠️ Multiple faces detected!")
         elif distraction:
-            face_alert = True
             current_alerts.add("⚠️ Distraction detected! Looking away while talking")
         elif face_data["no_face"]:
-            face_alert = True
             current_alerts.add("⚠️ No person detected!")
 
     # ------------------ VOICE ALERTS ------------------
-    voice_alert = voice_active or (time.time() - last_voice_time < SILENCE_TIMEOUT)
-    if voice_alert and not distraction:
+    if voice_active or (time.time() - last_voice_time < SILENCE_TIMEOUT):
         current_alerts.add("⚠️ Someone is talking!")
 
     # ------------------ YOLO ALERTS ------------------
     with yolo_lock:
         results_yolo = yolo_results
-    yolo_alert = False
     annotated = frame.copy()
     if results_yolo:
         scale_x = frame.shape[1] / 320
@@ -305,7 +295,6 @@ while True:
             x1, y1, x2, y2, conf, cls = r
             cls_name = yolo_model.names[int(cls)]
             if cls_name in ['cell phone', 'laptop'] and conf > 0.7:
-                yolo_alert = True
                 current_alerts.add(f"⚠️ {cls_name.upper()} detected!")
             cv2.rectangle(annotated, (int(x1*scale_x), int(y1*scale_y)), (int(x2*scale_x), int(y2*scale_y)), (0,255,0), 2)
 
