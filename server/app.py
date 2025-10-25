@@ -89,10 +89,35 @@ def log_data():
         if conn:
             conn.close()
 
-# =====================================
-# 🔹 Main Execution
-# =====================================
+@app.route('/get_latest_data', methods=['GET'])
+def get_latest_data():
+    """
+    Retrieves the last 50 proctoring events from the database.
+    """
+    conn = None
+    try:
+        conn = sqlite3.connect(DATABASE_FILE)
+        # This makes the cursor return rows that can be accessed by column name
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        
+        # Fetch the most recent 50 records
+        cursor.execute("SELECT * FROM events ORDER BY timestamp DESC LIMIT 50")
+        rows = cursor.fetchall()
+        
+        # Convert the row objects to a list of dictionaries
+        data = [dict(row) for row in rows]
+        
+        return jsonify(data)
+
+    except sqlite3.Error as e:
+        print(f"Database error: {e}")
+        return jsonify({"status": "error", "message": "Failed to read from database"}), 500
+    finally:
+        if conn:
+            conn.close()
+
 
 if __name__ == '__main__':
-    init_db() # ✨ Initialize the database when the server starts
+    init_db()
     app.run(host='0.0.0.0', port=5000, debug=True)
