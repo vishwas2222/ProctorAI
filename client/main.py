@@ -43,6 +43,8 @@ from mediapipe.tasks.python.vision.face_landmarker import FaceLandmarkerResult
 # =====================================
 SERVER_URL = "http://127.0.0.1:5000/log_data"
 STUDENT_ID = "student_001"
+# ✨ Generate a unique session ID based on the start time
+SESSION_ID = datetime.now().strftime("%Y%m%d_%H%M%S")
 LANDMARKER_TASK_FILE = "face_landmarker.task"
 
 # --- Download the FaceLandmarker model if it doesn't exist ---
@@ -502,13 +504,14 @@ try:
         with gesture_lock:
             if gesture_alert: current_alerts.add("Suspicious micro gesture detected!")
 
-        # --- Package and send data via Queue ---
+        # --- Package and send data via Queue (MODIFIED) ---
         with face_lock:
             metrics_payload = face_data.copy()
         metrics_payload['total_blinks'] = total_blinks
         
         payload = {
             "student_id": STUDENT_ID,
+            "session_id": SESSION_ID, # ✨ Add the session ID here
             "timestamp": datetime.utcnow().isoformat() + "Z",
             "alerts": sorted(list(current_alerts)),
             "metrics": metrics_payload
