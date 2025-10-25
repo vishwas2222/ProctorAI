@@ -46,6 +46,11 @@ st.title("Live Proctoring AI Dashboard 🧠")
 st.sidebar.title("Controls")
 student_id = st.sidebar.selectbox("Select Student:", ("student_001", "student_002", "student_003"))
 
+# ✨ NEW DOWNLOAD BUTTON
+st.sidebar.divider()
+report_url = f"http://127.0.0.1:5000/generate_report/{student_id}"
+st.sidebar.link_button("📄 Download PDF Report", report_url)
+
 # Fetch the data once per run
 df = fetch_data()
 

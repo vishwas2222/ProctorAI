@@ -1,7 +1,9 @@
-from flask import Flask, request, jsonify
+from flask import Flask, request, jsonify, send_file # ✨ New import
 from flask_cors import CORS
 import sqlite3
 import json
+from report_generator import generate_report # ✨ New import
+import os # ✨ New import
 
 # =====================================
 # 🔹 App Initialization
@@ -54,8 +56,7 @@ def init_db():
         conn = sqlite3.connect(DATABASE_FILE)
         cursor = conn.cursor()
         print("Successfully Connected to SQLite")
-        # ✨ Added 'emotion' column to the metrics TEXT blob. No schema change needed
-        # We will store the emotion inside the 'metrics' JSON blob
+        # We store the emotion inside the 'metrics' JSON blob
         cursor.execute("""
         CREATE TABLE IF NOT EXISTS events (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -93,8 +94,7 @@ def log_data():
         # Calculate and add the score
         score = calculate_integrity_score(alerts)
         
-        # The new emotion data is already inside data.get('metrics', {}),
-        # so no changes are needed here. The metrics_json will automatically include it.
+        # The new emotion data is already inside data.get('metrics', {})
         alerts_json = json.dumps(alerts)
         metrics_json = json.dumps(data.get('metrics', {}))
 
@@ -131,6 +131,24 @@ def get_latest_data():
     finally:
         if conn:
             conn.close()
+
+# ✨ NEW ENDPOINT
+@app.route('/generate_report/<student_id>', methods=['GET'])
+def download_report(student_id):
+    """Generates a PDF report and serves it for download."""
+    # Define a temporary file path for the report
+    report_path = f"temp_report_{student_id}.pdf"
+    
+    # Generate the PDF
+    generated_file = generate_report(student_id, report_path)
+    
+    if generated_file:
+        # Serve the file for download and then delete it
+        response = send_file(generated_file, as_attachment=True)
+        # os.remove(generated_file) # Temporarily disable auto-delete for debugging
+        return response
+    else:
+        return "Could not generate report: No data for student.", 404
 
 # =====================================
 # 🔹 Main Execution
