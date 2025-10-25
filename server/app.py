@@ -12,7 +12,7 @@ CORS(app)
 DATABASE_FILE = 'proctoring_data.db'
 
 # =====================================
-# 🔹 Scoring Logic (✨ NEW ✨)
+# 🔹 Scoring Logic
 # =====================================
 ALERT_WEIGHTS = {
     # Critical Alerts (High Impact)
@@ -54,7 +54,8 @@ def init_db():
         conn = sqlite3.connect(DATABASE_FILE)
         cursor = conn.cursor()
         print("Successfully Connected to SQLite")
-        # ✨ Added 'integrity_score' column
+        # ✨ Added 'emotion' column to the metrics TEXT blob. No schema change needed
+        # We will store the emotion inside the 'metrics' JSON blob
         cursor.execute("""
         CREATE TABLE IF NOT EXISTS events (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -89,15 +90,17 @@ def log_data():
         timestamp = data.get('timestamp')
         alerts = data.get('alerts', [])
         
-        # ✨ Calculate and add the score
+        # Calculate and add the score
         score = calculate_integrity_score(alerts)
         
+        # The new emotion data is already inside data.get('metrics', {}),
+        # so no changes are needed here. The metrics_json will automatically include it.
         alerts_json = json.dumps(alerts)
         metrics_json = json.dumps(data.get('metrics', {}))
 
         conn = sqlite3.connect(DATABASE_FILE)
         cursor = conn.cursor()
-        # ✨ Insert the new score into the database
+        # Insert the new score into the database
         sql = "INSERT INTO events (student_id, timestamp, alerts, metrics, integrity_score) VALUES (?, ?, ?, ?, ?)"
         cursor.execute(sql, (student_id, timestamp, alerts_json, metrics_json, score))
         conn.commit()

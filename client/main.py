@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
 ProctorAI Client - Fully integrated with robust, cross-platform features.
-This version combines the user's enhanced error handling and cross-platform
-support with the backend networking component.
+This version DOMPLETELY REMOVES 'fer' and 'tensorflow' to solve
+dependency conflicts. It now uses the modern MediaPipe Tasks API
+for all face-related analysis, including emotion detection via blendshapes.
 """
 
 import warnings
@@ -15,28 +16,97 @@ import sys
 import time
 import threading
 from collections import deque
-from datetime import datetime  # 👈 New import for timestamping
-import queue                 # 👈 New import for data transfer
-import requests              # 👈 New import for networking
+from datetime import datetime
+import queue
+import requests
+import urllib.request
 
 import cv2
 import numpy as np
 import torch
 import speech_recognition as sr
 from ultralytics import YOLO
+
+# --- ✨ New MediaPipe Tasks Imports ---
 import mediapipe as mp
+from mediapipe.tasks import python as mp_tasks
+from mediapipe.tasks.python import vision
+from mediapipe.tasks.python.vision.face_landmarker import FaceLandmarkerResult
 
 # =====================================
-# 🔹 Configuration (✨ INTEGRATED ✨)
+# 🔹 Configuration & Models
 # =====================================
 SERVER_URL = "http://127.0.0.1:5000/log_data"
-STUDENT_ID = "student_001"  # This would be dynamic in a real app
+STUDENT_ID = "student_001"
+LANDMARKER_TASK_FILE = "face_landmarker.task"
+
+# --- Download the FaceLandmarker model if it doesn't exist ---
+if not os.path.exists(LANDMARKER_TASK_FILE):
+    print(f"Downloading {LANDMARKER_TASK_FILE}...")
+    try:
+        url = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"
+        urllib.request.urlretrieve(url, LANDMARKER_TASK_FILE)
+        print("Download complete.")
+    except Exception as e:
+        print(f"[❌] Error: Could not download {LANDMARKER_TASK_FILE}. {e}")
+        print("Please download it manually from the URL above and place it in the same directory.")
+        sys.exit(1)
+
+
+# --- Initialize YOLO and (old) MediaPipe Hands/Holistic ---
+# We still use the old mp.solutions for hands/pose as they are separate
+yolo_model = None
+try:
+    yolo_model = YOLO("yolov8n.pt")
+except Exception as e:
+    print(f"[⚠️] Warning: Could not load YOLO model: {e}")
+    print("    Continuing without object detection.")
+
+device = "cuda" if torch.cuda.is_available() else "cpu"
+if yolo_model:
+    try:
+        yolo_model.to(device)
+    except Exception: pass
+
+mp_hands = mp.solutions.hands.Hands(max_num_hands=2, min_detection_confidence=0.7)
+mp_holistic = mp.solutions.holistic.Holistic(min_detection_confidence=0.5, min_tracking_confidence=0.5)
 
 # =====================================
-# 🔹 Cross-platform beep utility
+# 🔹 Global flags, locks & Queues
+# =====================================
+running = True
+data_to_send = queue.Queue()
+
+voice_active = False
+last_voice_time = 0.0
+
+# ✨ Face data now includes emotion
+face_data = {"count": 0, "turned_away": False, "no_face": False, "eye_alert": False, "blink": 0, "eye_velocity": 0.0, "emotion": "N/A"}
+hand_alert = False
+yolo_results = None
+gesture_alert = False
+
+face_lock = threading.Lock()
+yolo_lock = threading.Lock()
+hand_lock = threading.Lock()
+gesture_lock = threading.Lock()
+# Note: emotion_lock is no longer needed, it's unified with face_lock
+
+current_alerts = set()
+gaze_history = deque(maxlen=5)
+
+EAR_THRESH = 0.21
+EAR_CONSEC_FRAMES = 3
+blink_counter = 0
+total_blinks = 0
+SILENCE_TIMEOUT = 4
+
+# =====================================
+# 🔹 Helper functions
 # =====================================
 def beep_once():
     """Cross-platform single beep."""
+    # ... (this function is unchanged)
     try:
         if platform.system() == "Windows":
             import winsound
@@ -64,72 +134,59 @@ def beep_once():
     sys.stdout.write("\a")
     sys.stdout.flush()
 
-# =====================================
-# 🔹 Initialize models (YOLO + MediaPipe)
-# =====================================
-yolo_model = None
-try:
-    yolo_model = YOLO("yolov8n.pt")
-except Exception as e:
-    print(f"[⚠️] Warning: Could not load YOLO model: {e}")
-    print("    Continuing without object detection.")
+def eye_aspect_ratio(landmarks):
+    """Calculates EAR from MediaPipe FaceLandmarker landmarks."""
+    # Note: landmarks are now MediaPipe Landmark objects, not tuples
+    def dist(p1, p2):
+        return np.linalg.norm([p1.x - p2.x, p1.y - p2.y, p1.z - p2.z])
 
-device = "cuda" if torch.cuda.is_available() else "cpu"
-if yolo_model:
-    try:
-        yolo_model.to(device)
-    except Exception: pass
+    # Left Eye (indices from MediaPipe official docs)
+    left_p1 = landmarks[160]
+    left_p2 = landmarks[144]
+    left_p3 = landmarks[158]
+    left_p4 = landmarks[153]
+    left_p5 = landmarks[33]
+    left_p6 = landmarks[133]
+    ear_left = (dist(left_p1, left_p2) + dist(left_p3, left_p4)) / (2.0 * dist(left_p5, left_p6))
 
-mp_face = mp.solutions.face_mesh.FaceMesh(refine_landmarks=True, max_num_faces=3)
-mp_hands = mp.solutions.hands.Hands(max_num_hands=2, min_detection_confidence=0.7)
-mp_holistic = mp.solutions.holistic.Holistic(min_detection_confidence=0.5, min_tracking_confidence=0.5)
+    # Right Eye
+    right_p1 = landmarks[387]
+    right_p2 = landmarks[373]
+    right_p3 = landmarks[385]
+    right_p4 = landmarks[380]
+    right_p5 = landmarks[263]
+    right_p6 = landmarks[362]
+    ear_right = (dist(right_p1, right_p2) + dist(right_p3, right_p4)) / (2.0 * dist(right_p5, right_p6))
+    
+    return (ear_left + ear_right) / 2.0
 
-# =====================================
-# 🔹 Global flags, locks & Queues
-# =====================================
-running = True
-data_to_send = queue.Queue()  # ✨ Queue for sending data to the server
+def map_blendshapes_to_emotion(blendshapes):
+    """Simple emotion mapping from blendshapes."""
+    if not blendshapes:
+        return "N/A"
+    
+    # blendshapes is a list of Category objects. Convert to a dict.
+    scores = {b.category_name: b.score for b in blendshapes}
 
-voice_active = False
-last_voice_time = 0.0
-
-face_data = {"count": 0, "turned_away": False, "no_face": False, "eye_alert": False, "blink": 0, "eye_velocity": 0.0}
-hand_alert = False
-yolo_results = None
-gesture_alert = False
-
-face_lock = threading.Lock()
-yolo_lock = threading.Lock()
-hand_lock = threading.Lock()
-gesture_lock = threading.Lock()
-
-current_alerts = set()
-gaze_history = deque(maxlen=5)
-
-EAR_THRESH = 0.21
-EAR_CONSEC_FRAMES = 3
-blink_counter = 0
-total_blinks = 0
-SILENCE_TIMEOUT = 4
-
-# =====================================
-# 🔹 Helper functions
-# =====================================
-def eye_aspect_ratio(landmarks, left_indices, right_indices):
-    def ear(points):
-        A = np.linalg.norm(points[1] - points[5])
-        B = np.linalg.norm(points[2] - points[4])
-        C = np.linalg.norm(points[0] - points[3])
-        return 0.0 if C == 0 else (A + B) / (2.0 * C)
-    left = np.array([[landmarks[i].x, landmarks[i].y] for i in left_indices])
-    right = np.array([[landmarks[i].x, landmarks[i].y] for i in right_indices])
-    return (ear(left) + ear(right)) / 2.0
+    if scores.get("mouthSmileLeft", 0) > 0.5 or scores.get("mouthSmileRight", 0) > 0.5:
+        return "Happy"
+    if scores.get("mouthFrownLeft", 0) > 0.4 or scores.get("mouthFrownRight", 0) > 0.4:
+        return "Sad"
+    if scores.get("jawOpen", 0) > 0.5 and scores.get("eyeWideLeft", 0) > 0.4:
+        return "Surprised"
+    if scores.get("browDownLeft", 0) > 0.5 or scores.get("browDownRight", 0) > 0.5:
+        return "Angry"
+    if scores.get("mouthPucker", 0) > 0.5:
+        return "Neutral" # Often puckers slightly
+        
+    return "Neutral"
 
 # =====================================
-# 🔹 Data sender thread (✨ INTEGRATED ✨)
+# 🔹 Worker Threads
 # =====================================
 def send_data_thread():
     """A dedicated thread to send data packets to the server."""
+    # ... (this function is unchanged)
     while running:
         try:
             payload = data_to_send.get(timeout=1)
@@ -141,15 +198,19 @@ def send_data_thread():
         except Exception as e:
             print(f"[Network] An unexpected error occurred: {e}")
 
-# =====================================
-# 🔹 Worker Threads (Beep, Voice, Models)
-# =====================================
-# (Your excellent, robust worker threads are preserved below)
 last_alert_state = False
 def beep_thread():
+    """Beep thread now reads directly from face_data."""
+    # ... (this function is largely unchanged)
     global last_alert_state, yolo_results
     while running:
-        alert_state = face_data["turned_away"] or face_data["eye_alert"] or face_data["no_face"] or hand_alert or gesture_alert
+        with face_lock:
+            # Read all face alerts
+            alert_state = face_data["turned_away"] or face_data["eye_alert"] or face_data["no_face"]
+        
+        # Add other alerts
+        alert_state = alert_state or hand_alert or gesture_alert
+
         if yolo_model and yolo_results:
             with yolo_lock:
                 try:
@@ -162,12 +223,15 @@ def beep_thread():
                             alert_state = True
                             break
                 except Exception: pass
+        
         if alert_state and not last_alert_state:
             beep_once()
         last_alert_state = alert_state
         time.sleep(0.12)
 
 def start_voice_listener():
+    """Voice listener thread."""
+    # ... (this function is unchanged)
     global voice_active, last_voice_time
     try:
         recognizer = sr.Recognizer()
@@ -189,6 +253,8 @@ def start_voice_listener():
         return lambda wait_for_stop=True: None
 
 def yolo_thread(frame_getter):
+    """YOLO object detection thread."""
+    # ... (this function is unchanged)
     global yolo_results
     if not yolo_model: return
     frame_skip = 3
@@ -212,64 +278,131 @@ def yolo_thread(frame_getter):
                 yolo_results = None
         time.sleep(0.05)
 
-def facemesh_thread(frame_getter):
+# --- ✨ REPLACED `facemesh_thread` and `emotion_thread` ---
+def face_landmarker_thread(frame_getter):
+    """
+    A single thread to replace facemesh and emotion.
+    Uses the new FaceLandmarker task to get landmarks and blendshapes.
+    """
     global face_data, hand_alert, gaze_history, blink_counter, total_blinks
     no_face_start = None
-    LEFT_EYE_IDX = [33, 160, 158, 133, 153, 144]
-    RIGHT_EYE_IDX = [362, 385, 387, 263, 373, 380]
+
+    # 1. Create FaceLandmarker options
+    BaseOptions = mp_tasks.BaseOptions
+    FaceLandmarkerOptions = mp_tasks.vision.FaceLandmarkerOptions
+    VisionRunningMode = mp_tasks.vision.RunningMode
+
+    options = FaceLandmarkerOptions(
+        base_options=BaseOptions(model_asset_path=LANDMARKER_TASK_FILE),
+        running_mode=VisionRunningMode.VIDEO,
+        output_face_blendshapes=True, # Enable emotion data
+        output_facial_transformation_matrixes=True, # Enable head pose
+        num_faces=3
+    )
+    
+    # 2. Create the landmarker
+    try:
+        landmarker = vision.FaceLandmarker.create_from_options(options)
+    except Exception as e:
+        print(f"[❌] Failed to create FaceLandmarker: {e}")
+        print("This may be due to a missing or corrupt .task file.")
+        return
+
+    frame_timestamp_ms = 0
     while running:
         frame = frame_getter()
         if frame is None:
             time.sleep(0.05)
             continue
+        
         ih, iw = frame.shape[:2]
-        small_rgb = cv2.cvtColor(cv2.resize(frame, (320, 240)), cv2.COLOR_BGR2RGB)
+        
+        # 3. Convert frame to MediaPipe Image object
+        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=frame)
+        frame_timestamp_ms = int(time.time() * 1000)
+
+        # 4. Detect
         try:
-            results_face = mp_face.process(small_rgb)
-            results_hands = mp_hands.process(small_rgb)
-        except Exception: continue
+            results: FaceLandmarkerResult = landmarker.detect_for_video(mp_image, frame_timestamp_ms)
+        except Exception as e:
+            # print(f"[FaceLandmarker] Error: {e}")
+            continue
+
+        # 5. Process results and update global state
         with face_lock:
             face_data["eye_velocity"] = 0.0
-            if results_face and results_face.multi_face_landmarks:
-                faces = results_face.multi_face_landmarks
-                face_data["count"] = len(faces)
+            if results and results.face_landmarks:
+                face_data["count"] = len(results.face_landmarks)
                 face_data.update({"turned_away": False, "no_face": False, "eye_alert": False})
-                for face_landmarks in faces:
-                    try:
-                        nose, le, re = face_landmarks.landmark[1], face_landmarks.landmark[33], face_landmarks.landmark[263]
-                        head_yaw = (re.x - le.x) / 2 - (nose.x - 0.5)
-                        if abs(head_yaw) > 0.15: face_data["turned_away"] = True
-                        li, ri = face_landmarks.landmark[468], face_landmarks.landmark[473]
-                        gaze_x = (li.x + ri.x) / 2
-                        gaze_history.append(gaze_x)
-                        if len(gaze_history) > 1:
-                            face_data["eye_velocity"] = float(np.mean(np.abs(np.diff(list(gaze_history)))))
-                        if not (0.35 < gaze_x < 0.65): face_data["eye_alert"] = True
-                        ear_val = eye_aspect_ratio(face_landmarks.landmark, LEFT_EYE_IDX, RIGHT_EYE_IDX)
-                        if ear_val < EAR_THRESH: blink_counter += 1
-                        else:
-                            if blink_counter >= EAR_CONSEC_FRAMES: total_blinks += 1
-                            blink_counter = 0
-                    except Exception: pass
+                
+                # Use the first detected face for most metrics
+                first_face_landmarks = results.face_landmarks[0]
+                
+                # --- Head Pose (Yaw) ---
+                if results.facial_transformation_matrixes:
+                    matrix = results.facial_transformation_matrixes[0]
+                    # Extract yaw from rotation matrix
+                    head_yaw = np.degrees(np.arcsin(-matrix[2][0]))
+                    if abs(head_yaw) > 15: # 15 degrees threshold
+                        face_data["turned_away"] = True
+
+                # --- Gaze (Eye Alert) ---
+                # Using Left (468-472) and Right (473-477) eye pupils
+                li, ri = first_face_landmarks[468], first_face_landmarks[473]
+                gaze_x = (li.x + ri.x) / 2
+                gaze_history.append(gaze_x)
+                if len(gaze_history) > 1:
+                    face_data["eye_velocity"] = float(np.mean(np.abs(np.diff(list(gaze_history)))))
+                
+                # Simple gaze check (assumes center is ~0.5)
+                if not (0.35 < gaze_x < 0.65): 
+                    face_data["eye_alert"] = True
+                
+                # --- Blinks ---
+                ear_val = eye_aspect_ratio(first_face_landmarks)
+                if ear_val < EAR_THRESH: 
+                    blink_counter += 1
+                else:
+                    if blink_counter >= EAR_CONSEC_FRAMES: 
+                        total_blinks += 1
+                    blink_counter = 0
+                
+                # --- Emotion ---
+                if results.face_blendshapes:
+                    face_data["emotion"] = map_blendshapes_to_emotion(results.face_blendshapes[0])
+
                 no_face_start = None
             else:
-                if no_face_start is None: no_face_start = time.time()
+                # No face detected logic
+                if no_face_start is None: 
+                    no_face_start = time.time()
                 elif time.time() - no_face_start > 2:
-                    face_data.update({"count": 0, "turned_away": False, "no_face": True, "eye_alert": False})
+                    face_data.update({"count": 0, "turned_away": False, "no_face": True, "eye_alert": False, "emotion": "N/A"})
                 else:
-                    face_data.update({"count": 0, "turned_away": False, "no_face": False, "eye_alert": False})
-        with hand_lock:
-            hand_alert = False
-            if results_hands and results_hands.multi_hand_landmarks:
-                for hand_landmarks in results_hands.multi_hand_landmarks:
-                    try:
+                    face_data.update({"count": 0, "turned_away": False, "no_face": False, "eye_alert": False, "emotion": "N/A"})
+        
+        # --- Hand detection (still uses old API) ---
+        # This can be run separately
+        small_rgb = cv2.cvtColor(cv2.resize(frame, (320, 240)), cv2.COLOR_BGR2RGB)
+        try:
+            results_hands = mp_hands.process(small_rgb)
+            with hand_lock:
+                hand_alert = False
+                if results_hands and results_hands.multi_hand_landmarks:
+                    for hand_landmarks in results_hands.multi_hand_landmarks:
                         if hand_landmarks.landmark[8].y * ih > ih * 0.6:
                             hand_alert = True
                             break
-                    except Exception: continue
+        except Exception:
+            with hand_lock:
+                hand_alert = False
+                
         time.sleep(0.05)
 
+
 def holistic_thread(frame_getter):
+    """Holistic thread for gestures."""
+    # ... (this function is unchanged)
     global gesture_alert
     while running:
         frame = frame_getter()
@@ -302,10 +435,12 @@ def get_frame(): return current_frame.copy() if current_frame is not None else N
 # Start all worker threads
 print("[🚀] Starting all threads...")
 stop_listen = start_voice_listener()
-threading.Thread(target=send_data_thread, daemon=True).start() # ✨ Start the sender thread
+threading.Thread(target=send_data_thread, daemon=True).start()
 threading.Thread(target=beep_thread, daemon=True).start()
 threading.Thread(target=yolo_thread, args=(get_frame,), daemon=True).start()
-threading.Thread(target=facemesh_thread, args=(get_frame,), daemon=True).start()
+# --- ✨ Start the new unified thread ---
+threading.Thread(target=face_landmarker_thread, args=(get_frame,), daemon=True).start()
+# --- `facemesh_thread` and `emotion_thread` are REMOVED ---
 threading.Thread(target=holistic_thread, args=(get_frame,), daemon=True).start()
 
 print("[🎥] Camera started... Press 'q' to quit.")
@@ -352,8 +487,9 @@ try:
 
         # --- ✨ Package and send data via Queue ✨ ---
         with face_lock:
-            metrics_payload = face_data.copy()
+            metrics_payload = face_data.copy() # This now includes emotion
         metrics_payload['total_blinks'] = total_blinks
+        
         payload = {
             "student_id": STUDENT_ID,
             "timestamp": datetime.utcnow().isoformat() + "Z",
@@ -369,6 +505,10 @@ try:
             y_offset += 40
         
         with face_lock:
+            # ✨ Add emotion to the display
+            emotion_text = f"Emotion: {face_data['emotion']}"
+            cv2.putText(annotated, emotion_text, (annotated.shape[1] - 250, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 0, 255), 2)
+
             cv2.putText(annotated, f"Faces: {face_data['count']}", (20, y_offset), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
             cv2.putText(annotated, f"Blinks: {total_blinks}", (20, y_offset + 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
             cv2.putText(annotated, f"Gaze Vel: {face_data['eye_velocity']:.3f}", (20, y_offset + 60), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 0), 2)
