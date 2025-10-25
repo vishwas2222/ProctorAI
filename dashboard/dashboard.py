@@ -3,7 +3,7 @@ import requests
 import pandas as pd
 import time
 import json
-from datetime import datetime
+import plotly.express as px
 
 # =====================================
 # 🔹 Configuration
@@ -12,50 +12,38 @@ SERVER_URL = "http://127.0.0.1:5000/get_latest_data"
 
 st.set_page_config(
     page_title="Live Proctoring AI Dashboard",
-    page_icon="📊",
-    layout="wide",
-    initial_sidebar_state="expanded"
+    page_icon="🛡️",
+    layout="wide"
 )
 
 # =====================================
 # 🔹 Helper Function
 # =====================================
+@st.cache_data(ttl=2)
 def fetch_data():
     """Fetch the latest data from the server and return as a DataFrame."""
     try:
         response = requests.get(SERVER_URL, timeout=5)
         if response.status_code == 200:
             data = response.json()
-            if not data:
-                return pd.DataFrame()
+            if not data: return pd.DataFrame()
             
             df = pd.DataFrame(data)
-            # Convert timestamp strings to datetime objects for sorting and display
             df['timestamp'] = pd.to_datetime(df['timestamp'])
-            # Parse the JSON strings in 'alerts' and 'metrics' columns
             df['alerts'] = df['alerts'].apply(json.loads)
-            df['metrics'] = df['metrics'].apply(json.loads)
             return df.sort_values(by='timestamp', ascending=False).reset_index(drop=True)
-        else:
-            return pd.DataFrame()
+        return pd.DataFrame()
     except requests.exceptions.RequestException:
         return pd.DataFrame()
 
 # =====================================
 # 🔹 Dashboard UI
 # =====================================
-st.title("Live Proctoring AI Dashboard 📊")
+st.title("Live Proctoring AI Dashboard 🛡️")
 
-# --- Sidebar for student selection ---
 st.sidebar.title("Controls")
-# In a real app, you would fetch a list of students. We'll use a placeholder.
-student_id = st.sidebar.selectbox(
-    "Select Student:",
-    ("student_001", "student_002", "student_003"),
-    key="student_selector"
-)
+student_id = st.sidebar.selectbox("Select Student:", ("student_001", "student_002", "student_003"))
 
-# --- Main content area ---
 placeholder = st.empty()
 
 while True:
@@ -63,58 +51,51 @@ while True:
     
     with placeholder.container():
         if df.empty:
-            st.warning(f"No data received for {student_id}. Is the client application running?")
+            st.warning("No data received yet. Is the server and client running?")
         else:
-            # Filter data for the selected student
             student_df = df[df['student_id'] == student_id].copy()
 
             if student_df.empty:
                 st.info(f"Waiting for data from {student_id}...")
+            # ✨ Defensive check: Ensure the column exists before proceeding
+            elif 'integrity_score' not in student_df.columns:
+                st.error("Data is being received, but the 'integrity_score' is missing. Please restart the server to recreate the database.")
             else:
-                # --- LATEST STATUS ---
-                st.subheader(f"Latest Status for {student_id}")
+                st.subheader(f"Live Status: {student_id}")
                 latest_event = student_df.iloc[0]
+                # ✨ Use .get() for safety. Provides a default value if key is missing.
+                latest_score = latest_event.get('integrity_score', 100)
                 
-                # Use columns for a cleaner layout
-                col1, col2, col3, col4 = st.columns(4)
-                
-                # Display latest metrics
-                latest_metrics = latest_event['metrics']
-                col1.metric("Face Count", latest_metrics.get('count', 'N/A'))
-                col2.metric("Total Blinks", latest_metrics.get('total_blinks', 'N/A'))
-                col3.metric("Gaze Velocity", f"{latest_metrics.get('eye_velocity', 0):.3f}")
-                
-                # Display latest timestamp
-                latest_time = latest_event['timestamp'].strftime('%H:%M:%S')
-                col4.metric("Last Update Time", latest_time)
+                if len(student_df) > 1:
+                    previous_score = student_df.iloc[1].get('integrity_score', 100)
+                    delta = latest_score - previous_score
+                else:
+                    delta = 0
 
-                # Display current alerts
-                latest_alerts = latest_event['alerts']
+                st.metric(
+                    label="**Current Integrity Score**",
+                    value=f"{latest_score}/100",
+                    delta=f"{delta}",
+                    delta_color="inverse" if delta < 0 else "off"
+                )
+
+                latest_alerts = latest_event.get('alerts', [])
                 if latest_alerts:
                     alert_str = " | ".join([f"⚠️ {a}" for a in latest_alerts])
-                    st.error(f"**Current Alerts:** {alert_str}")
+                    st.error(f"**Last Alert:** {alert_str}")
                 else:
                     st.success("**Status:** All Clear")
-                
+
                 st.divider()
 
-                # --- HISTORICAL ALERT LOG ---
-                st.subheader("Historical Alert Log")
+                st.subheader("Integrity Score Over Time")
+                chart_df = student_df.sort_values(by='timestamp', ascending=True)
                 
-                # Create a log of only the events that had alerts
-                alert_log_df = student_df[student_df['alerts'].apply(lambda x: len(x) > 0)].copy()
-
-                if alert_log_df.empty:
-                    st.write("No alerts have been triggered for this student yet.")
-                else:
-                    # Format for display
-                    alert_log_df['Time'] = alert_log_df['timestamp'].dt.strftime('%Y-%m-%d %H:%M:%S')
-                    alert_log_df['Alerts Triggered'] = alert_log_df['alerts'].apply(lambda x: ', '.join(x))
-                    
-                    st.dataframe(
-                        alert_log_df[['Time', 'Alerts Triggered']],
-                        use_container_width=True,
-                        hide_index=True
-                    )
+                fig = px.line(
+                    chart_df, x='timestamp', y='integrity_score',
+                    title='Score Trend', markers=True, range_y=[0, 105]
+                )
+                fig.update_layout(xaxis_title="Time", yaxis_title="Integrity Score")
+                st.plotly_chart(fig, use_container_width=True)
     
-    time.sleep(2) # Refresh the dashboard every 2 seconds
+    time.sleep(2)
